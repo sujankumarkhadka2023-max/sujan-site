@@ -145,14 +145,16 @@ async function hub(root,notice,ok){
  const j=await fapi('me');if(!$('ch')||root!==$('ch'))return;
  if(j.error==='auth'){gate(root,'Please sign in again.');return}
  if(j.error){root.innerHTML='<div class="chk">Chat</div><h1>Friends</h1><div class="chnote">'+esc(j.error)+'</div><button class="chb" id="ch-retry" type="button">Try again</button>';$('ch-retry').onclick=()=>hub(root);return}
- FR=j;draw2(root,notice,ok);
- if(!hubT)hubT=setInterval(async()=>{if(!$('ch')||!$('ch-friends')){clearInterval(hubT);hubT=0;return}if(document.activeElement&&document.activeElement.id==='ch-add-in')return;const x=await fapi('me');if(x&&!x.error&&$('ch-friends')){const a=JSON.stringify([FR.friends,FR.inc,FR.out]);FR=x;if(a!==JSON.stringify([x.friends,x.inc,x.out]))draw2($('ch'))}},15000);
+ FR=j;try{await keySync()}catch(e){notice=notice||'This browser cannot make chat keys. Try Chrome or Brave, and turn off private browsing.'}
+ draw2(root,notice,ok);
+ if(!hubT)hubT=setInterval(async()=>{if(!$('ch')||!$('ch-friends')){clearInterval(hubT);hubT=0;return}if(document.activeElement&&document.activeElement.id==='ch-add-in')return;const x=await fapi('me');if(x&&!x.error&&$('ch-friends')){const a=JSON.stringify([FR.friends,FR.inc,FR.out]),o=FR.other;FR=x;await keySync().catch(()=>{});if(a!==JSON.stringify([x.friends,x.inc,x.out]))draw2($('ch'))}},15000);
 }
 function draw2(root,notice,ok){
  const f=FR,me=esc(f.name),share='Add me on The Sujan Khadka chat. My code is '+f.code+' at https://sujankumarkhadka.com.np/chat';
  root.innerHTML=`<div class="chk">Chat</div><h1>Friends</h1>
  <p class="chd">Share your code, add a friend with theirs, and chat in your own room.</p>
  ${who()}
+ ${FR&&FR.other?'<div class="chnote">'+esc(OTHER)+' <button class="chb" id="ch-usehere" type="button" style="margin-top:8px">Use this phone for chat</button></div>':''}
  ${notice?'<div class="chnote">'+esc(notice)+'</div>':''}${ok?'<div class="chok">'+esc(ok)+'</div>':''}
  <div id="ch-friends">
  <div class="chk" style="margin:0">Your code</div>
@@ -167,13 +169,15 @@ function draw2(root,notice,ok){
  <h2 id="ch-how">How it works</h2>
  <ol class="chl"><li>Sign in with Google. You get your own code.</li><li>Send your code to a friend, or type your friend's code and tap <b>Send request</b>.</li><li>When they accept, you get a room named with both first names. Each friend has a separate room.</li><li>Inside a room you can send messages, photos, files and voice notes, and tap <b>📞 Voice call</b>.</li><li>Messages stay until one of you taps <b>Delete conversation</b>. That deletes it for both of you and keeps the friendship.</li></ol>
  <h2>Good to know</h2>
- <details class="chq"><summary>Can you read my messages?</summary><p>Messages are scrambled in your browser before they are sent and are stored scrambled. Each room has its own key, which the site gives only to the two friends after they sign in. Because the site makes that key, the site owner could technically unlock a room. We do not read chats. Do not send anything you would not want others to see.</p></details>
+ <details class="chq"><summary>Can you read my messages?</summary><p>No. Each phone makes its own secret key and keeps it in the browser. The site stores only the public half. The key for your room is worked out on your two phones, so the site never has it and only stores scrambled text. Open a room and compare its safety code with your friend once. If the codes match, nobody changed the keys in between.</p></details>
+ <details class="chq"><summary>What if I change phones or clear my browser?</summary><p>Your key lives only in this browser. On a new phone, or after clearing browser data, you get a new key, and old messages cannot be opened any more. Nobody can restore them, not even us. Your friend will see a new safety code. Chat on one phone at a time.</p></details>
  <details class="chq"><summary>What do you keep about me?</summary><p>Your first name from Google, a scrambled account ID, your code, your friends list and your messages. We never show or store your email. Messages are deleted when you or your friend delete the conversation.</p></details>
  <details class="chq"><summary>Is a voice call private?</summary><p>The sound goes directly from phone to phone and is scrambled on the way. Nothing is recorded or saved. Both people need the chat page open, and calls can fail on a few strict mobile networks.</p></details>
  <details class="chq"><summary>Can someone take a screenshot?</summary><p>Yes. No website can stop a screenshot or a photo of the screen. Only chat with people you trust.</p></details>
  <details class="chq"><summary>What if someone I do not know sends me a request?</summary><p>Tap Decline. If someone is rude or threatening, decline or remove them and tell us on the Contact page.</p></details>
  <p class="chn">Do not use chat for anything illegal or to harass anyone.</p>`;
  {const o=$('ch-out');if(o)o.onclick=()=>{dropSess();FR=null;try{google.accounts.id.disableAutoSelect()}catch(e){}route()}}
+ {const u=$('ch-usehere');if(u)u.onclick=async()=>{u.disabled=true;const k=await myKey();const j=await fapi('setkey',{pub:{x:k.x,y:k.y}});if(j.error==='auth'){gate(root,'Please sign in again.');return}if(j.error){hub2(root,j.error);return}FR=j;FR.other=false;draw2(root,'','This phone is now used for chat.')}}
  $('ch-cp').onclick=()=>{const b=$('ch-cp'),d=()=>{b.textContent='Copied ✓';setTimeout(()=>b.textContent='Copy code',1600)};if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(f.code).then(d,()=>{});else d()};
  $('ch-sh').onclick=()=>{if(navigator.share)navigator.share({title:'Chat code',text:share}).catch(()=>{});else $('ch-cp').click()};
  const add=async()=>{const i=$('ch-add-in'),b=$('ch-add'),v=i.value.trim();if(!v)return;b.disabled=true;b.textContent='One moment…';const j=await fapi('add',{code:v});if(j.error==='auth'){gate(root,'Please sign in again.');return}if(j.error){b.disabled=false;b.textContent='Send request';hub2(root,j.error);return}FR=j;draw2(root,'',j.ok)};
@@ -184,18 +188,52 @@ function draw2(root,notice,ok){
  root.querySelectorAll('[data-rm]').forEach(b=>b.onclick=async()=>{if(!confirm('Remove '+b.dataset.n+' from your friends? Your conversation with them will be deleted for both of you.'))return;b.disabled=true;const j=await fapi('remove',{u:b.dataset.rm});if(j.error){hub2(root,j.error);return}FR=j;draw2(root,'')});
 }
 function hub2(root,msg){draw2(root,msg)}
+/* Private room keys: every phone makes its own secret key and keeps it in this browser. The site only stores the public half. The room key is worked out here from your secret key and your friend's public key, so the site never has it. */
+const EK='sk_ekey';
+async function myKey(){
+ let j=ls.get(EK,null);
+ try{if(j&&j.d&&j.x&&j.y){const priv=await crypto.subtle.importKey('jwk',{kty:'EC',crv:'P-256',d:j.d,x:j.x,y:j.y,ext:true},{name:'ECDH',namedCurve:'P-256'},false,['deriveBits']);return{priv,x:j.x,y:j.y}}}catch(e){}
+ const kp=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},true,['deriveBits']);
+ const w=await crypto.subtle.exportKey('jwk',kp.privateKey);
+ ls.set(EK,{d:w.d,x:w.x,y:w.y});
+ const priv=await crypto.subtle.importKey('jwk',{kty:'EC',crv:'P-256',d:w.d,x:w.x,y:w.y,ext:true},{name:'ECDH',namedCurve:'P-256'},false,['deriveBits']);
+ return{priv,x:w.x,y:w.y};
+}
+async function roomKey(k,peer,room){
+ const pub=await crypto.subtle.importKey('jwk',{kty:'EC',crv:'P-256',x:peer.x,y:peer.y,ext:true},{name:'ECDH',namedCurve:'P-256'},false,[]);
+ const bits=await crypto.subtle.deriveBits({name:'ECDH',public:pub},k.priv,256);
+ const hk=await crypto.subtle.importKey('raw',bits,'HKDF',false,['deriveBits']);
+ const out=await crypto.subtle.deriveBits({name:'HKDF',hash:'SHA-256',salt:new TextEncoder().encode(room),info:new TextEncoder().encode('sk-friend-room-v1')},hk,256);
+ return B64(out);
+}
+async function safetyCode(a,b){
+ const t=[a.x+a.y,b.x+b.y].sort().join('|'),h=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t)));
+ let o=[];for(let i=0;i<8;i++)o.push(String(((h[i*2]<<8)|h[i*2+1])%100000).padStart(5,'0'));return o.slice(0,6).join(' ');
+}
+async function keySync(){ // make sure this phone has a key and the site knows its public half
+ const k=await myKey(),mine=k.x+'.'+k.y;
+ if(FR){if(!FR.pk){const j=await fapi('setkey',{pub:{x:k.x,y:k.y}});if(!j.error)FR=j}FR.other=!!FR.pk&&FR.pk!==mine}
+ return k;
+}
+const OTHER='Chat is set up on another phone or browser. Messages sent now can only be read there. If you want to chat on this phone instead, tap the button above. Messages already sent to the other phone cannot be opened here.';
 async function friendRoom(root,uid){
  root.innerHTML='<div class="chk">Chat</div><h1>Opening…</h1>';
+ if(!FR){const m=await fapi('me');if(m.error==='auth'){gate(root,'Please sign in again.');return}if(m.error){history.replaceState(null,'','/chat');hub(root,m.error);return}FR=m}
+ let k;try{k=await keySync()}catch(e){history.replaceState(null,'','/chat');hub(root,'This browser cannot make chat keys. Try Chrome or Brave, and turn off private browsing.');return}
+ if(FR.other){history.replaceState(null,'','/chat');draw2(root,'',0);return}
  const j=await fapi('open',{u:uid});
  if(j.error==='auth'){gate(root,'Please sign in again.');return}
  if(j.error){history.replaceState(null,'','/chat');hub(root,j.error);return}
- room(root,{k:'f',room:j.room,key:j.key,name:j.me+' & '+j.peer,peer:j.peer});
+ if(!j.peerPub){history.replaceState(null,'','/chat');hub(root,j.peer+' has not opened chat on their phone yet. Ask them to open Chat once, then try again.');return}
+ if(!j.myPub||j.myPub.x!==k.x||j.myPub.y!==k.y){history.replaceState(null,'','/chat');FR.pk='';FR.other=true;draw2(root,'',0);return}
+ let key,safe;try{key=await roomKey(k,j.peerPub,j.room);safe=await safetyCode({x:k.x,y:k.y},j.peerPub)}catch(e){history.replaceState(null,'','/chat');hub(root,'Could not set up the room key. Try again.');return}
+ room(root,{k:'f',room:j.room,key:key,name:j.me+' & '+j.peer,peer:j.peer,safe:safe});
 }
 function leaveRemote(e){try{const ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/api/group/'+e.r);const cid=ls.get('skc_'+e.r,null)||(CFG.gid&&sess()?'x'.repeat(16):null);
  if(!cid){return}ws.onopen=()=>{const u=CFG.gid&&sess();ws.send(JSON.stringify({t:'hello',cid,tok:u?u.token:undefined}));setTimeout(()=>{try{ws.send(JSON.stringify({t:'leave'}))}catch(x){}setTimeout(()=>{try{ws.close()}catch(x){}},400)},300)}}catch(x){}}
 /* ---------------- room ---------------- */
 async function room(root,h){
- const isG=h.k==='g',isF=h.k==='f';let ent=isF?{k:'f',r:h.room,key:h.key,n:h.name}:chats().find(x=>x.r===h.room);
+ const isG=h.k==='g',isF=h.k==='f';let ent=isF?{k:'f',r:h.room,key:h.key,n:h.name,safe:h.safe}:chats().find(x=>x.r===h.room);
  if(!ent){const gs=chats().filter(e=>e.k==='g');if(isG&&gs.length>=MAXG){hub(root,'You are already in '+MAXG+' groups, which is the most you can join. Leave one below, then open the link again.');history.replaceState(null,'','/chat');return}
   ent={k:h.k,r:h.room,key:h.key,n:isG?h.name:'Private chat',c:Date.now(),x:Date.now()+36500*864e5};saveChat(ent)}
  let key;try{key=await crypto.subtle.importKey('raw',UB64(h.key),'AES-GCM',false,['encrypt','decrypt'])}catch(e){root.innerHTML='<div class="chnote">This link is not valid.</div><button class="chb" onclick="location.hash=\'\'">All chats</button>';return}
@@ -211,7 +249,7 @@ async function room(root,h){
  <div class="chlog" id="ch-log" aria-live="polite"></div><div class="chn" id="ch-ty" style="min-height:18px"></div>
  <div class="chrec" id="ch-rec" hidden><i></i><span class="tm" id="ch-rtm">Recording 0:00</span><button id="ch-rcx" type="button">Cancel</button><button class="go" id="ch-rsd" type="button">Send</button></div>
  <div class="chc" id="ch-comp"><button class="chi" id="ch-att" type="button" aria-label="Send a file" title="Send a file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 11-9 9a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8"/></svg></button><button class="chi" id="ch-mic" type="button" aria-label="Record a voice message" title="Record a voice message"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><textarea id="ch-in" rows="1" maxlength="1000" placeholder="Write a message" aria-label="Message"></textarea><button class="chb" id="ch-send" type="button">Send</button></div><input type="file" id="ch-file" hidden>
- <div class="chbar" style="margin-top:8px"><span class="chn" style="margin:0">${isF?'Messages, voice notes and files (up to 8 MB) stay until one of you deletes the conversation.':'Messages, voice notes and files (up to 8 MB) disappear one hour after they are '+(isG?'sent':'seen')+'.'}</span><button class="chb r" id="ch-end" type="button">${isF?'Delete conversation':isG?(ent.owner?'End group':'Leave group'):'End chat'}</button></div>
+ <div class="chbar" style="margin-top:8px"><span class="chn" style="margin:0">${isF?'Messages, voice notes and files (up to 8 MB) stay until one of you deletes the conversation. Safety code: <b>'+esc(ent.safe||'')+'</b>. Compare it with your friend once, for example on a call. If it is the same on both phones, nobody is listening in.':'Messages, voice notes and files (up to 8 MB) disappear one hour after they are '+(isG?'sent':'seen')+'.'}</span><button class="chb r" id="ch-end" type="button">${isF?'Delete conversation':isG?(ent.owner?'End group':'Leave group'):'End chat'}</button></div>
  <p class="chn">Screenshots cannot be blocked. Chat only with people you trust. To report abuse, leave the chat and write to us on the Contact page.</p>`;
  $('ch-back').onclick=()=>{location.hash=''};{const o=$('ch-out');if(o)o.onclick=()=>{dropSess();route()}}
  const link=location.href;$('ch-link').value=link;
@@ -430,7 +468,7 @@ async function onMsg(m){
  if(m.t==='err'&&m.fid){for(const [k,w] of [...S.w])if(k.startsWith('u:'+m.fid+':'))w.rej(new Error(m.e));return}
  if(m.t==='err'){const t=$('ch-ty');if(t)t.textContent=m.e==='slow'?'You are sending too fast. Wait a moment.':'Your friend has too many unread messages.';return}
  if(m.t==='msg'){if(S.msgs.has(m.id))return;const p=await dec(m.iv,m.ct);S.hadPeer=true;
-  const x={id:m.id,mine:S.k==='f'&&m.s===S.you,text:p?p.m:'This message could not be opened.',n:p&&p.n,ts:m.ts||Date.now()};if(x.mine)x.state='sent';
+  const x={id:m.id,mine:S.k==='f'&&m.s===S.you,text:p?p.m:(S.k==='f'?'This message cannot be opened on this phone. It was sent before the key changed, or to another phone.':'This message could not be opened.'),n:p&&p.n,ts:m.ts||Date.now()};if(x.mine)x.state='sent';
   const pf=p&&p.f;if(pf&&m.fid&&/^[A-Za-z0-9_-]{6,24}$/.test(m.fid)&&['f','v','i'].includes(pf.k)&&Number.isInteger(pf.n)&&pf.n>=1&&pf.n<=44){x.fid=m.fid;x.f={k:pf.k,name:safeName(pf.name),type:String(pf.type||'').slice(0,60),size:Math.max(0,+pf.size||0),n:pf.n,d:Math.max(0,Math.min(600,+pf.d||0))}}
   if(S.k==='g'){x.until=x.ts+HOUR;if(x.until<=Date.now())return}
   S.msgs.set(m.id,x);persist();draw();ackPending()}

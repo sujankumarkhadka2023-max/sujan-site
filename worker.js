@@ -757,14 +757,39 @@ async function handle({ request: req, env, next }) {
   }
 }
 
+// Content Security Policy. 'unsafe-inline' stays because the pages use inline scripts and styles; everything else is limited to the hosts the site really uses.
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://accounts.google.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com",
+  "style-src 'self' 'unsafe-inline' https://accounts.google.com",
+  "img-src 'self' data: blob: https:",
+  "media-src 'self' blob: https:",
+  "font-src 'self' data:",
+  "connect-src 'self' blob: data: wss://sujankumarkhadka.com.np https://api.open-meteo.com https://geocoding-api.open-meteo.com https://ipwho.is https://api.bigdatacloud.net https://accounts.google.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com",
+  "frame-src https://accounts.google.com https://www.youtube-nocookie.com https://player.vimeo.com https://w.soundcloud.com https://archive.org",
+  "worker-src 'self' blob: https://cdn.jsdelivr.net",
+  "manifest-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'self'"
+].join('; ');
+
 export default {
   async fetch(request, env) {
+    if (new URL(request.url).pathname === '/.well-known/security.txt') { // where people can report a security problem
+      return new Response('Contact: mailto:sujankumarkhadka56@gmail.com\nContact: https://sujankumarkhadka.com.np/p/contact\nExpires: 2027-12-27T00:00:00.000Z\nPreferred-Languages: en\nCanonical: https://sujankumarkhadka.com.np/.well-known/security.txt\n', { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' } });
+    }
     const res = await handle({ request, env, next: () => env.ASSETS.fetch(request) });
     if (res.status === 101 || res.webSocket) return res;
     const h = new Headers(res.headers); // basic browser safety headers on every response
     if (!h.has('x-content-type-options')) h.set('x-content-type-options', 'nosniff');
     if (!h.has('referrer-policy')) h.set('referrer-policy', 'strict-origin-when-cross-origin');
     if (!h.has('x-frame-options')) h.set('x-frame-options', 'SAMEORIGIN');
+    if (!h.has('strict-transport-security')) h.set('strict-transport-security', 'max-age=31536000'); // browsers keep using https for one year
+    if (!h.has('permissions-policy')) h.set('permissions-policy', 'camera=(), microphone=(self), geolocation=(self), payment=(), usb=(), interest-cohort=()'); // only the microphone (chat voice) and location (weather) are allowed, and only on this site
+    if (!h.has('content-security-policy') && (h.get('content-type') || '').includes('text/html')) h.set('content-security-policy', CSP); // pages may only load scripts, frames and data from the places the site really uses
+    if (!h.has('cross-origin-opener-policy')) h.set('cross-origin-opener-policy', 'same-origin-allow-popups'); // other sites cannot reach this window; Google sign-in popups still work
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
   }
 };
@@ -849,7 +874,6 @@ const frCode = () => { const r = crypto.getRandomValues(new Uint8Array(24)); let
 const frNorm = t => { t = String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); if (t.startsWith('SK')) t = t.slice(2); return t.length === 8 && [...t].every(c => FR_ALPHA.includes(c)) ? 'SK-' + t.slice(0, 4) + '-' + t.slice(4) : null; };
 const frRoom = async (a, b) => 'fr-' + chHex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('fr:' + [a, b].sort().join(':')))).slice(0, 24);
 const FR_ROOM = /^fr-[0-9a-f]{24}$/;
-async function frKey(env, room) { const h = await hmac(chKey(env), 'fkey' + room); const u = new Uint8Array(32); for (let i = 0; i < 32; i++) u[i] = parseInt(h.substr(i * 2, 2), 16); return b64u(u); }
 const frDo = (env, name, path, body) => env.USER.get(env.USER.idFromName(name)).fetch('https://u.local' + path, { method: 'POST', body: JSON.stringify(body || {}) }).then(r => r.json());
 async function friendsRoute(req, env) {
   if (req.method !== 'POST') return J({ error: 'POST only' }, 405);
@@ -892,9 +916,17 @@ async function friendsRoute(req, env) {
       try { await env.CHAT.get(env.CHAT.idFromName(fr.r)).fetch('https://r.local/wipe', { method: 'POST' }); } catch (e) {} }
     return frState(env, me);
   }
+  if (a === 'setkey') { // each phone makes its own secret key; only the public half is stored here
+    const p = b && b.pub, ok = x => typeof x === 'string' && /^[A-Za-z0-9_-]{43}$/.test(x);
+    if (!p || !ok(p.x) || !ok(p.y)) return J({ error: 'Bad key.' }, 400);
+    await frDo(env, me, '/setk', { k: p.x + '.' + p.y });
+    return frState(env, me);
+  }
   if (a === 'open' && okU(other)) {
     const fr = st.f[other]; if (!fr) return J({ error: 'You are not friends yet.' }, 404);
-    return J({ room: fr.r, key: await frKey(env, fr.r), peer: fr.n, me: myName });
+    const ts = await frDo(env, other, '/state', {}), pk = k => { const m = /^([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/.exec(k || ''); return m ? { x: m[1], y: m[2] } : null; };
+    // the room key is made in the two browsers from these public keys; the server never has it
+    return J({ room: fr.r, peer: fr.n, me: myName, myPub: pk(st.p.k), peerPub: pk(ts.p && ts.p.k) });
   }
   return frState(env, me);
 }
@@ -916,7 +948,7 @@ async function frAccept(env, me, myName, other, otherName) {
 }
 async function frState(env, me, extra) {
   const st = await frDo(env, me, '/state', {}), list = (m, f) => Object.keys(m).map(k => ({ u: k, n: m[k].n, ...(f ? { r: m[k].r } : {}) })).sort((a, b) => a.n.localeCompare(b.n));
-  return J({ code: st.p.c, name: st.p.n, friends: list(st.f, 1), inc: list(st.i), out: list(st.o), ...(extra || {}) });
+  return J({ code: st.p.c, name: st.p.n, pk: st.p.k || '', friends: list(st.f, 1), inc: list(st.i), out: list(st.o), ...(extra || {}) });
 }
 async function chatRoute(req, env) {
   if (await chHit(req, 'ws', 60)) return J({ error: 'Too many requests. Wait a minute.' }, 429);
@@ -1179,10 +1211,11 @@ export class ChatUser {
     const out = o => new Response(JSON.stringify(o));
     if (P === '/claim') { const b = await req.json(); const k = 'c:' + b.c; if (await st.get(k)) return out({ ok: false }); await st.put(k, b.u); return out({ ok: true }); }
     if (P === '/find') { const b = await req.json(); return out({ u: (await st.get('c:' + b.c)) || '' }); }
-    if (P === '/state' || P === '/profile' || P === '/set' || P === '/has') {
+    if (P === '/state' || P === '/profile' || P === '/set' || P === '/has' || P === '/setk') {
       if (P !== '/state' && P !== '/has') {
         const b = await req.json();
-        if (P === '/profile') await st.put('p', { n: String(b.n || 'Friend').slice(0, 30), c: String(b.c) });
+        if (P === '/profile') { const old = (await st.get('p')) || {}; await st.put('p', { n: String(b.n || 'Friend').slice(0, 30), c: String(b.c), k: old.k || '' }); }
+        else if (P === '/setk') { const old = (await st.get('p')) || null; if (old) await st.put('p', { ...old, k: String(b.k) }); }
         else if (['f', 'i', 'o'].includes(b.k) && /^u[0-9a-f]{24}$/.test(b.u)) { const m = (await st.get(b.k)) || {}; if (b.v) m[b.u] = b.v; else delete m[b.u]; await st.put(b.k, m); }
       }
       const f = (await st.get('f')) || {};
