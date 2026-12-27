@@ -624,6 +624,7 @@ async function handle({ request: req, env, next }) {
   if ((p === '/learn' || p.startsWith('/learn/')) && (r === 'GET' || r === 'HEAD') && !LN_PATHS.includes((decodeURIComponent(p).replace(/\/+$/, '')) || '/')) return new Response(r === 'HEAD' ? null : '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>This page has been removed — The Sujan Khadka</title><meta name="robots" content="noindex"></head><body style="font-family:system-ui,sans-serif;max-width:560px;margin:60px auto;padding:0 16px"><h1>This page has been removed</h1><p><a href="/learn">See the Learn section</a> or <a href="/">go to the home page</a>.</p></body></html>', { status: 410, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=3600' } });
   if (p === '/api/turn' && r === 'GET') return turnRoute(req, env);
   if (p === '/api/chat-config' || p === '/api/chat-login') return chatAuthRoute(req, env);
+  if (p === '/api/friends') return friendsRoute(req, env);
   if (p.startsWith('/api/chat/') || p.startsWith('/api/group/')) return chatRoute(req, env);
   if (p === '/api/hit' && r === 'POST') return statsHit(req, env);
   if (p === '/api/push-key' || p === '/api/push-sub' || p === '/api/push-unsub' || p === '/api/notice') return pushRoute(req, env, false);
@@ -797,6 +798,7 @@ async function blobSweep(st, now) {
 async function blobNext(st) { let n = 0; for (const [, v] of await st.list({ prefix: 'bx:' })) if (!n || v < n) n = v; return n; }
 const chSend = (ws, o) => { try { ws.send(JSON.stringify(o)); } catch (e) {} };
 // Sign in with Google (optional: only active when GOOGLE_CLIENT_ID is set). Google proves who the person is, we keep only a hashed id.
+const GID = env => env.GOOGLE_CLIENT_ID || '379531909325-s1f64s01v8rvd1hkmpqjeehql4n1msaa.apps.googleusercontent.com';
 const chKey = env => env.CHAT_SECRET || env.ADMIN_PASSWORD; // CHAT_SECRET is optional; it keeps chat sign-ins fully separate from the developer login
 const chHex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
 async function chToken(env, uid) { const exp = Date.now() + 30 * 864e5; return uid + '.' + exp + '.' + await hmac(chKey(env), 'chat' + uid + '.' + exp); }
@@ -807,24 +809,25 @@ async function chVerify(env, tok) {
 }
 async function chatAuthRoute(req, env) {
   const u = new URL(req.url);
-  if (u.pathname === '/api/chat-config') return J({ gid: env.GOOGLE_CLIENT_ID && chKey(env) ? env.GOOGLE_CLIENT_ID : '' }, 200, { 'cache-control': 'no-store' });
+  if (u.pathname === '/api/chat-config') return J({ gid: GID(env) && chKey(env) ? GID(env) : '' }, 200, { 'cache-control': 'no-store' });
   if (req.method !== 'POST') return J({ error: 'POST only' }, 405);
   if (await chHit(req, 'login', 20)) return J({ error: 'Too many sign-in attempts. Wait a minute.' }, 429);
   const o = req.headers.get('origin');
   if (o && o !== u.origin) return J({ error: 'Forbidden' }, 403);
-  if (!env.GOOGLE_CLIENT_ID || !chKey(env)) return J({ error: 'Sign-in is not set up.' }, 503);
+  if (!GID(env) || !chKey(env)) return J({ error: 'Sign-in is not set up.' }, 503);
   let b; try { b = await req.json(); } catch (e) { return J({ error: 'Bad request' }, 400); }
   const cred = String((b && b.credential) || '');
   if (cred.length < 100 || cred.length > 4000) return J({ error: 'Bad sign-in' }, 400);
   let g; try { const r = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(cred)); if (!r.ok) throw 0; g = await r.json(); } catch (e) { return J({ error: 'Google sign-in could not be checked.' }, 401); }
   const okIss = g.iss === 'accounts.google.com' || g.iss === 'https://accounts.google.com';
-  if (g.aud !== env.GOOGLE_CLIENT_ID || !okIss || !g.sub || +g.exp * 1000 < Date.now() || String(g.email_verified) !== 'true') return J({ error: 'Google sign-in was not accepted.' }, 401);
+  if (g.aud !== GID(env) || !okIss || !g.sub || +g.exp * 1000 < Date.now() || String(g.email_verified) !== 'true') return J({ error: 'Google sign-in was not accepted.' }, 401);
   const uid = 'u' + chHex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('chat:' + g.sub))).slice(0, 24);
   const token = await chToken(env, uid);
+  try { if (env.USER) await frEnsure(env, uid, g.given_name || g.name); } catch (e) { return J({ error: 'Could not set up your chat account. Try again.' }, 500); }
   return J({ token, uid, name: String(g.given_name || g.name || '').slice(0, 30), exp: +token.split('.')[1] }, 200, { 'cache-control': 'no-store' });
 }
 async function chWho(env, ws, m, at) { // returns the person's id, or null after telling the browser to sign in
-  if (!env.GOOGLE_CLIENT_ID) return String(m.cid || '');
+  if (!GID(env)) return String(m.cid || '');
   const uid = await chVerify(env, m.tok);
   if (!uid) { chSend(ws, { t: 'auth' }); try { ws.close(1000, 'auth'); } catch (e) {} return null; }
   return uid;
@@ -840,6 +843,81 @@ async function chHit(req, kind, max) {
   } catch (e) {}
   return false;
 }
+// ---- FRIENDS: each signed-in person has a unique code. Friends send requests, and every pair of friends gets one room named with both first names. ----
+const FR_ALPHA = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', FR_MAXF = 200, FR_MAXP = 50;
+const frCode = () => { const r = crypto.getRandomValues(new Uint8Array(24)); let o = ''; for (const n of r) { if (n < 248 && o.length < 8) o += FR_ALPHA[n % 31]; } return o.length === 8 ? 'SK-' + o.slice(0, 4) + '-' + o.slice(4) : frCode(); };
+const frNorm = t => { t = String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); if (t.startsWith('SK')) t = t.slice(2); return t.length === 8 && [...t].every(c => FR_ALPHA.includes(c)) ? 'SK-' + t.slice(0, 4) + '-' + t.slice(4) : null; };
+const frRoom = async (a, b) => 'fr-' + chHex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('fr:' + [a, b].sort().join(':')))).slice(0, 24);
+const FR_ROOM = /^fr-[0-9a-f]{24}$/;
+async function frKey(env, room) { const h = await hmac(chKey(env), 'fkey' + room); const u = new Uint8Array(32); for (let i = 0; i < 32; i++) u[i] = parseInt(h.substr(i * 2, 2), 16); return b64u(u); }
+const frDo = (env, name, path, body) => env.USER.get(env.USER.idFromName(name)).fetch('https://u.local' + path, { method: 'POST', body: JSON.stringify(body || {}) }).then(r => r.json());
+async function friendsRoute(req, env) {
+  if (req.method !== 'POST') return J({ error: 'POST only' }, 405);
+  if (!env.USER || !env.CHAT) return J({ error: 'Chat is not set up yet.' }, 503);
+  if (await chHit(req, 'fr', 120)) return J({ error: 'Too many requests. Wait a minute.' }, 429);
+  const u = new URL(req.url), o = req.headers.get('origin');
+  if (o && o !== u.origin) return J({ error: 'Forbidden' }, 403);
+  const me = await chVerify(env, (req.headers.get('authorization') || '').replace(/^Bearer /, ''));
+  if (!me) return J({ error: 'auth' }, 401);
+  let b; try { b = await req.json(); } catch (e) { return J({ error: 'Bad request' }, 400); }
+  let a = String((b && b.a) || ''), other = String((b && b.u) || '');
+  const okU = x => /^u[0-9a-f]{24}$/.test(x) && x !== me;
+  const st = await frDo(env, me, '/state', {});
+  if (!st.p) return J({ error: 'auth' }, 401); // signed in before friends existed: sign in once more
+  const myName = st.p.n;
+  if (a === 'add') {
+    if (await chHit(req, 'fadd', 15)) return J({ error: 'Too many requests. Wait a minute.' }, 429);
+    const code = frNorm(b.code);
+    if (!code) return J({ error: 'That code does not look right. It looks like SK-ABCD-2345.' }, 400);
+    const f = await frDo(env, 'dir', '/find', { c: code });
+    if (!f.u) return J({ error: 'No one has that code. Check it with your friend.' }, 404);
+    if (f.u === me) return J({ error: 'That is your own code. Send it to your friend instead.' }, 400);
+    if (st.f[f.u]) return J({ error: 'You are already friends.' }, 400);
+    if (Object.keys(st.f).length >= FR_MAXF) return J({ error: 'Your friends list is full.' }, 400);
+    const ts = await frDo(env, f.u, '/state', {});
+    if (!ts.p) return J({ error: 'No one has that code. Check it with your friend.' }, 404);
+    if (st.i[f.u]) { b.a = 'accept'; b.u = f.u; return frAccept(env, me, myName, f.u, ts.p.n); }
+    if (st.o[f.u]) return J({ error: 'You already sent a request to ' + ts.p.n + '. Wait for them to accept.' }, 400);
+    if (Object.keys(st.o).length >= FR_MAXP || Object.keys(ts.i).length >= FR_MAXP) return J({ error: 'Too many waiting requests. Try again later.' }, 400);
+    await frDo(env, me, '/set', { k: 'o', u: f.u, v: { n: ts.p.n, t: Date.now() } });
+    await frDo(env, f.u, '/set', { k: 'i', u: me, v: { n: myName, t: Date.now() } });
+    return frState(env, me, { ok: 'Request sent to ' + ts.p.n + '.' });
+  }
+  if (a === 'accept' && okU(other)) { if (!st.i[other]) return J({ error: 'That request is no longer there.' }, 404); return frAccept(env, me, myName, other, st.i[other].n); }
+  if (a === 'decline' && okU(other)) { await frDo(env, me, '/set', { k: 'i', u: other, v: null }); await frDo(env, other, '/set', { k: 'o', u: me, v: null }); return frState(env, me); }
+  if (a === 'cancel' && okU(other)) { await frDo(env, me, '/set', { k: 'o', u: other, v: null }); await frDo(env, other, '/set', { k: 'i', u: me, v: null }); return frState(env, me); }
+  if (a === 'remove' && okU(other)) {
+    const fr = st.f[other];
+    if (fr) { await frDo(env, me, '/set', { k: 'f', u: other, v: null }); await frDo(env, other, '/set', { k: 'f', u: me, v: null });
+      try { await env.CHAT.get(env.CHAT.idFromName(fr.r)).fetch('https://r.local/wipe', { method: 'POST' }); } catch (e) {} }
+    return frState(env, me);
+  }
+  if (a === 'open' && okU(other)) {
+    const fr = st.f[other]; if (!fr) return J({ error: 'You are not friends yet.' }, 404);
+    return J({ room: fr.r, key: await frKey(env, fr.r), peer: fr.n, me: myName });
+  }
+  return frState(env, me);
+}
+async function frEnsure(env, uid, name) { // creates the person's profile and unique code at sign-in; the name comes from Google, never from the browser
+  const nm = String(name || '').replace(/[^\p{L}\p{N} .'-]/gu, '').trim().slice(0, 30) || 'Friend';
+  const st = await frDo(env, uid, '/state', {});
+  if (st.p && st.p.n === nm) return st;
+  let code = st.p ? st.p.c : '';
+  for (let i = 0; !code && i < 8; i++) { const c = frCode(); if ((await frDo(env, 'dir', '/claim', { c, u: uid })).ok) code = c; }
+  if (!code) throw new Error('code');
+  return frDo(env, uid, '/profile', { n: nm, c: code });
+}
+async function frAccept(env, me, myName, other, otherName) {
+  const room = await frRoom(me, other), t = Date.now();
+  await frDo(env, me, '/set', { k: 'f', u: other, v: { n: otherName, r: room, t } });
+  await frDo(env, other, '/set', { k: 'f', u: me, v: { n: myName, r: room, t } });
+  for (const [x, y] of [[me, other], [other, me]]) { await frDo(env, x, '/set', { k: 'i', u: y, v: null }); await frDo(env, x, '/set', { k: 'o', u: y, v: null }); }
+  return frState(env, me, { ok: 'You and ' + otherName + ' are now friends.' });
+}
+async function frState(env, me, extra) {
+  const st = await frDo(env, me, '/state', {}), list = (m, f) => Object.keys(m).map(k => ({ u: k, n: m[k].n, ...(f ? { r: m[k].r } : {}) })).sort((a, b) => a.n.localeCompare(b.n));
+  return J({ code: st.p.c, name: st.p.n, friends: list(st.f, 1), inc: list(st.i), out: list(st.o), ...(extra || {}) });
+}
 async function chatRoute(req, env) {
   if (await chHit(req, 'ws', 60)) return J({ error: 'Too many requests. Wait a minute.' }, 429);
   const u = new URL(req.url), m = u.pathname.match(/^\/api\/(chat|group)\/([A-Za-z0-9_-]{16,64})$/);
@@ -854,9 +932,11 @@ async function chatRoute(req, env) {
 export class ChatRoom {
   constructor(ctx, env) { this.ctx = ctx; this.env = env; }
   async fetch(req) {
+    if (new URL(req.url).pathname === '/wipe') { await this.wipe('ended'); return new Response('ok'); } // only our own code can reach this: public paths always start with /api/
     if (this.ctx.getWebSockets().length >= 6) return new Response('Room is busy', { status: 429 });
     const pair = new WebSocketPair(), [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ rid: new URL(req.url).pathname.split('/').pop() });
     return new Response(null, { status: 101, webSocket: client });
   }
   peers(slot) { return this.ctx.getWebSockets().filter(s => (s.deserializeAttachment() || {}).slot === slot); }
@@ -890,7 +970,9 @@ export class ChatRoom {
     if (m.t === 'hello') {
       const cid = await chWho(this.env, ws, m, at); if (cid === null) return;
       if (!/^[A-Za-z0-9_-]{16,40}$/.test(cid)) return;
-      if (await st.get('dead')) { chSend(ws, { t: 'ended', why: 'expired' }); try { ws.close(1000, 'ended'); } catch (e) {} return; }
+      const fr = FR_ROOM.test(at.rid || '');
+      if (fr) { let ok = false; try { ok = (await frDo(this.env, cid, '/has?r=' + at.rid, {})).ok; } catch (e) {} if (!ok) { chSend(ws, { t: 'ended', why: 'ended' }); try { ws.close(1000, 'ended'); } catch (e) {} return; } }
+      else if (await st.get('dead')) { chSend(ws, { t: 'ended', why: 'expired' }); try { ws.close(1000, 'ended'); } catch (e) {} return; }
       const room = (await st.get('room')) || { a: null, b: null, c: now };
       if (now > room.c + CH_TTL) { await this.wipe('expired'); return; }
       let slot = room.a === cid ? 'a' : room.b === cid ? 'b' : !room.a ? 'a' : !room.b ? 'b' : null;
@@ -901,10 +983,11 @@ export class ChatRoom {
       }
       at.cid = cid; at.slot = slot; ws.serializeAttachment(at);
       const other = slot === 'a' ? 'b' : 'a';
-      chSend(ws, { t: 'joined', you: slot, peer: this.peers(other).length > 0, locked: !!(room.a && room.b), exp: room.c + CH_TTL });
+      chSend(ws, { t: 'joined', you: slot, peer: this.peers(other).length > 0, locked: !!(room.a && room.b), exp: room.c + CH_TTL, fr });
       for (const s of this.peers(other)) chSend(s, { t: 'peer', on: true, locked: !!(room.a && room.b) });
-      const q = await st.list({ prefix: 'q:' + slot + ':' });
-      for (const [, v] of q) chSend(ws, { t: 'msg', id: v.id, iv: v.iv, ct: v.ct, ts: v.ts, fid: v.fid });
+      if (fr) { for (const [, v] of await st.list({ prefix: 'h:' })) chSend(ws, { t: 'msg', id: v.id, iv: v.iv, ct: v.ct, ts: v.ts, fid: v.fid, s: v.s }); }
+      else { const q = await st.list({ prefix: 'q:' + slot + ':' });
+      for (const [, v] of q) chSend(ws, { t: 'msg', id: v.id, iv: v.iv, ct: v.ct, ts: v.ts, fid: v.fid }); }
       await this.plan();
       return;
     }
@@ -913,19 +996,24 @@ export class ChatRoom {
     if (m.t === 'msg') {
       const id = String(m.id || ''), iv = String(m.iv || ''), ct = String(m.ct || '');
       if (!/^[A-Za-z0-9_-]{6,24}$/.test(id) || !iv || iv.length > 40 || !ct || ct.length > 5000) return;
-      const q = await st.list({ prefix: 'q:' + other + ':' });
+      const fr = FR_ROOM.test(at.rid || '');
+      const q = fr ? new Map() : await st.list({ prefix: 'q:' + other + ':' });
       if (q.size >= CH_QUEUE) { chSend(ws, { t: 'err', e: 'queue', id }); return; }
       const rec = { id, iv, ct, ts: now };
       const fid = m.fid ? String(m.fid) : '';
       if (fid) { if (!CH_FID.test(fid)) return; rec.fid = fid; const rm = await st.get('room'); await blobKeep(st, fid, rm.c + CH_TTL); }
-      await st.put('q:' + other + ':' + id, rec);
-      chSend(ws, { t: 'sent', id });
+      if (fr) { // friend rooms keep every message until someone deletes the conversation (the newest 1000 are kept)
+        rec.s = at.slot; const all = await st.list({ prefix: 'h:' });
+        if (all.size >= 1000) await st.delete([...all.keys()].slice(0, all.size - 999));
+        await st.put('h:' + String(now).padStart(14, '0') + ':' + id, rec);
+      } else await st.put('q:' + other + ':' + id, rec);
+      chSend(ws, { t: 'sent', id, ts: now });
       for (const s of this.peers(other)) chSend(s, { t: 'msg', ...rec });
     } else if (m.t === 'seen') {
       const id = String(m.id || '');
       if (!/^[A-Za-z0-9_-]{6,24}$/.test(id)) return;
-      const seenRec = await st.get('q:' + at.slot + ':' + id);
-      await st.delete('q:' + at.slot + ':' + id);
+      const seenRec = FR_ROOM.test(at.rid || '') ? null : await st.get('q:' + at.slot + ':' + id);
+      if (!FR_ROOM.test(at.rid || '')) await st.delete('q:' + at.slot + ':' + id);
       if (seenRec && seenRec.fid) { await blobKeep(st, seenRec.fid, now + CH_HOUR); await this.plan(); }
       for (const s of this.peers(other)) chSend(s, { t: 'seen', id });
     } else if (m.t === 'blob') {
@@ -942,7 +1030,10 @@ export class ChatRoom {
       if (!iv || iv.length > 40 || !ct || ct.length > 4200) return;
       for (const s of this.peers(other)) chSend(s, { t: 'sig', iv, ct });
     } else if (m.t === 'end') {
-      await this.wipe('ended');
+      if (FR_ROOM.test(at.rid || '')) { // delete the conversation for both friends, but keep the friendship
+        const room = await st.get('room'); await st.deleteAlarm(); await st.deleteAll(); if (room) await st.put('room', room);
+        for (const s of this.ctx.getWebSockets()) chSend(s, { t: 'cleared' });
+      } else await this.wipe('ended');
     }
   }
   async webSocketClose(ws) {
@@ -969,7 +1060,7 @@ export class GroupRoom {
   }
   online() { return this.ctx.getWebSockets().filter(s => (s.deserializeAttachment() || {}).cid); }
   async reg(uid, op, exp) { // the person's own list of groups, kept by a small per-person object: at most 5 groups
-    if (!this.env.GOOGLE_CLIENT_ID || !this.env.USER || !/^u[0-9a-f]{24}$/.test(uid)) return true;
+    if (!GID(this.env) || !this.env.USER || !/^u[0-9a-f]{24}$/.test(uid)) return true;
     try { const rid = await this.ctx.storage.get('rid'); if (!rid) return true;
       const r = await this.env.USER.get(this.env.USER.idFromName(uid)).fetch('https://u.local/' + op + '?r=' + encodeURIComponent(rid) + '&x=' + (exp || 0));
       return !!(await r.json()).ok; } catch (e) { return true; }
@@ -1084,14 +1175,28 @@ export class GroupRoom {
 export class ChatUser {
   constructor(ctx) { this.ctx = ctx; }
   async fetch(req) {
-    const u = new URL(req.url), r = (u.searchParams.get('r') || '').slice(0, 64), x = +u.searchParams.get('x') || 0, st = this.ctx.storage, now = Date.now();
+    const u = new URL(req.url), st = this.ctx.storage, now = Date.now(), P = u.pathname;
+    const out = o => new Response(JSON.stringify(o));
+    if (P === '/claim') { const b = await req.json(); const k = 'c:' + b.c; if (await st.get(k)) return out({ ok: false }); await st.put(k, b.u); return out({ ok: true }); }
+    if (P === '/find') { const b = await req.json(); return out({ u: (await st.get('c:' + b.c)) || '' }); }
+    if (P === '/state' || P === '/profile' || P === '/set' || P === '/has') {
+      if (P !== '/state' && P !== '/has') {
+        const b = await req.json();
+        if (P === '/profile') await st.put('p', { n: String(b.n || 'Friend').slice(0, 30), c: String(b.c) });
+        else if (['f', 'i', 'o'].includes(b.k) && /^u[0-9a-f]{24}$/.test(b.u)) { const m = (await st.get(b.k)) || {}; if (b.v) m[b.u] = b.v; else delete m[b.u]; await st.put(b.k, m); }
+      }
+      const f = (await st.get('f')) || {};
+      if (P === '/has') { const r = u.searchParams.get('r'); return out({ ok: Object.values(f).some(x => x.r === r) }); }
+      return out({ p: (await st.get('p')) || null, f, i: (await st.get('i')) || {}, o: (await st.get('o')) || {} });
+    }
+    const r = (u.searchParams.get('r') || '').slice(0, 64), x = +u.searchParams.get('x') || 0;
     const g = (await st.get('g')) || {};
     for (const k in g) if (g[k] <= now) delete g[k];
     let ok = true;
-    if (u.pathname === '/join') { if (!g[r]) { if (Object.keys(g).length >= 5) ok = false; else g[r] = x || now + 36500 * 864e5; } }
-    else if (u.pathname === '/leave') delete g[r];
+    if (P === '/join') { if (!g[r]) { if (Object.keys(g).length >= 5) ok = false; else g[r] = x || now + 36500 * 864e5; } }
+    else if (P === '/leave') delete g[r];
     await st.put('g', g);
-    return new Response(JSON.stringify({ ok, n: Object.keys(g).length }));
+    return out({ ok, n: Object.keys(g).length });
   }
 }
 // ---- GROUP END ----
